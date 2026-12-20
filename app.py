@@ -1,5 +1,6 @@
 import os
 import hashlib
+import re
 import streamlit as st
 from dotenv import load_dotenv
 load_dotenv()
@@ -25,13 +26,48 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 
 st.set_page_config(page_title="PDF Chatbot - Ask Your Book")
 st.title("PDF Chatbot - Ask Your Book")
 st.write("Upload your PDF, then ask any question from it!")
 st.caption("Supports large PDFs up to 500-600 pages.")
+
+def get_best_source_doc(answer, docs):
+    # Find the doc that has maximum word overlap with the answer
+    answer_words = set(re.findall(r"\w+", answer.lower()))
+    if not answer_words:
+        return docs[0]
+    best_doc = docs[0]
+    best_score = -1
+    for doc in docs:
+        doc_words = set(re.findall(r"\w+", doc.page_content.lower()))
+        score = len(answer_words & doc_words)
+        if score > best_score:
+            best_score = score
+            best_doc = doc
+    return best_doc
+
+def get_position(page_no, first_line, page_texts):
+    # Return Top / Middle / Bottom based on where the text is in the full page
+    full_page_text = page_texts.get(page_no, "")
+    full_lines = full_page_text.split("\n")
+    total_lines = len(full_lines)
+    if total_lines == 0:
+        return "Top"
+    line_no = 1
+    search_text = first_line[:60]
+    for idx, pline in enumerate(full_lines):
+        if search_text and search_text in pline:
+            line_no = idx + 1
+            break
+    percent = (line_no / total_lines) * 100
+    if percent <= 33:
+        return "Top"
+    elif percent <= 66:
+        return "Middle"
+    else:
+        return "Bottom"
 
 # 1. PDF Upload
 uploaded_file = st.file_uploader("Upload your PDF here", type="pdf")
@@ -42,7 +78,7 @@ if uploaded_file:
 
     # Clear old data if a new file is uploaded
     if st.session_state.get("file_hash") != file_hash:
-        for key in ["chain", "retriever", "page_texts", "file_hash"]:
+        for key in ["retriever", "llm", "prompt", "page_texts", "file_hash"]:
             if key in st.session_state:
                 del st.session_state[key]
         st.session_state.file_hash = file_hash
@@ -51,7 +87,7 @@ if uploaded_file:
         st.success("PDF uploaded successfully!")
 
     # 2. Build RAG with FAISS
-    if "chain" not in st.session_state:
+    if "retriever" not in st.session_state:
         with st.spinner("Reading your PDF, please wait..."):
             loader = PyPDFLoader("temp.pdf")
             docs = loader.load()
@@ -64,15 +100,12 @@ if uploaded_file:
                 p = d.metadata.get("page", 0) + 1
                 page_texts[p] = d.page_content
 
-            # Chunk size 1000 for accurate answers
             splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
             documents = splitter.split_documents(docs)
 
             embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-
-            # FAISS for large PDFs
             db = FAISS.from_documents(documents, embeddings)
-            retriever = db.as_retriever(search_kwargs={"k": 4})
+            retriever = db.as_retriever(search_kwargs={"k": 5})
 
             prompt = ChatPromptTemplate.from_template("""
             Answer only from the given document, do not use your own knowledge.
@@ -87,14 +120,9 @@ if uploaded_file:
 
             llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
 
-            chain = (
-                {"context": retriever, "question": RunnablePassthrough()}
-                | prompt
-                | llm
-                | StrOutputParser()
-            )
-            st.session_state.chain = chain
             st.session_state.retriever = retriever
+            st.session_state.prompt = prompt
+            st.session_state.llm = llm
             st.session_state.page_texts = page_texts
             st.success("AI is ready! Now ask your question.")
 
@@ -103,21 +131,27 @@ if uploaded_file:
 
     if question:
         with st.spinner("Finding your answer..."):
-            answer = st.session_state.chain.invoke(question)
+            # SINGLE retrieval - same docs are used for answer and source
+            # This is the main fix for wrong page number
+            source_docs = st.session_state.retriever.invoke(question)
+
+            context = "\n\n".join([d.page_content for d in source_docs])
+            formatted_prompt = st.session_state.prompt.format(context=context, question=question)
+            answer = st.session_state.llm.invoke(formatted_prompt)
+            answer_text = answer.content if hasattr(answer, "content") else str(answer)
+
         st.write("**Answer:**")
-        st.write(answer)
+        st.write(answer_text)
 
         # 4. Show Source - Only 1 Exact Page + Position
         st.write("---")
         st.write("**Source - Check it yourself:**")
 
-        source_docs = st.session_state.retriever.invoke(question)
-
-        # Show only the best 1 result
         if source_docs:
-            doc = source_docs[0]
-            page_no = doc.metadata.get("page", 0) + 1
-            content = doc.page_content
+            # Pick the doc that actually matches the answer
+            best_doc = get_best_source_doc(answer_text, source_docs)
+            page_no = best_doc.metadata.get("page", 0) + 1
+            content = best_doc.page_content
             lines = content.split("\n")
 
             first_line = ""
@@ -126,29 +160,7 @@ if uploaded_file:
                     first_line = line.strip()
                     break
 
-            # Find position in full page
-            full_page_text = st.session_state.page_texts.get(page_no, "")
-            full_lines = full_page_text.split("\n")
-            total_lines = len(full_lines)
-
-            line_no = 1
-            search_text = first_line[:60]
-            for idx, pline in enumerate(full_lines):
-                if search_text and search_text in pline:
-                    line_no = idx + 1
-                    break
-
-            # Calculate Position - Top / Middle / Bottom
-            if total_lines == 0:
-                position = "Top"
-            else:
-                percent = (line_no / total_lines) * 100
-                if percent <= 33:
-                    position = "Top"
-                elif percent <= 66:
-                    position = "Middle"
-                else:
-                    position = "Bottom"
+            position = get_position(page_no, first_line, st.session_state.page_texts)
 
             st.info(f"Page No. {page_no} | Position: {position} of the page")
             st.text(first_line[:300] + "...")
