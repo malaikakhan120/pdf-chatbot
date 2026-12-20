@@ -1,8 +1,8 @@
-streamlit
-langchain-community
-langchain-text-splitters
-langchain-google-genai
-langchain-core
-python-dotenv
-pypdf
-faiss-cpu
+streamlit>=1.50
+python-dotenv>=1.0
+pandas>=2.0
+pymupdf>=1.24.3
+langchain-core>=0.3
+langchain-community>=0.3
+langchain-google-genai>=2.0
+faiss-cpu>=1.8
