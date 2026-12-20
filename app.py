@@ -26,7 +26,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 
 st.set_page_config(page_title="PDF Chatbot - Ask Your Book")
 st.title("PDF Chatbot - Ask Your Book")
@@ -34,7 +33,8 @@ st.write("Upload your PDF, then ask any question from it!")
 st.caption("Supports large PDFs up to 500-600 pages.")
 
 def get_best_source_doc(answer, docs):
-    # Find the doc that has maximum word overlap with the answer
+    # FIX: Make sure answer is always a string, even if it comes as a list
+    answer = str(answer) if answer is not None else ""
     answer_words = set(re.findall(r"\w+", answer.lower()))
     if not answer_words:
         return docs[0]
@@ -132,13 +132,18 @@ if uploaded_file:
     if question:
         with st.spinner("Finding your answer..."):
             # SINGLE retrieval - same docs are used for answer and source
-            # This is the main fix for wrong page number
             source_docs = st.session_state.retriever.invoke(question)
 
             context = "\n\n".join([d.page_content for d in source_docs])
             formatted_prompt = st.session_state.prompt.format(context=context, question=question)
             answer = st.session_state.llm.invoke(formatted_prompt)
-            answer_text = answer.content if hasattr(answer, "content") else str(answer)
+
+            # FIX: content can be a list, convert it to plain text
+            raw_content = answer.content if hasattr(answer, "content") else str(answer)
+            if isinstance(raw_content, list):
+                answer_text = " ".join([str(part.get("text", "") if isinstance(part, dict) else str(part)) for part in raw_content])
+            else:
+                answer_text = str(raw_content)
 
         st.write("**Answer:**")
         st.write(answer_text)
