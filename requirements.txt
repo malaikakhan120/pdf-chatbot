@@ -6,3 +6,4 @@ langchain-core>=0.3
 langchain-community>=0.3
 langchain-google-genai>=2.0
 faiss-cpu>=1.8
+psycopg2-binary>=2.9.9
