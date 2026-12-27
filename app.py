@@ -2,7 +2,7 @@
 
 Sections in this file:
   1. Settings and page setup
-  2. Accounts / subscriptions / activity log (SQLite)
+  2. Accounts / subscriptions / activity log (Supabase PostgreSQL)
   3. PDF engine (reading, indexing, answering with page + line numbers)
   4. Web pages (login, chatbot, my account, admin panel)
 """
@@ -13,7 +13,8 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
+import psycopg2
+from psycopg2.extras import DictCursor
 import time
 import uuid
 from contextlib import contextmanager
@@ -32,7 +33,7 @@ load_dotenv()
 # ---- Configuration: .env file first, then Streamlit Secrets --------------------
 _KEYS = ["GOOGLE_API_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "APP_NAME", "APP_URL",
          "CONTACT_INFO", "GEMINI_MODEL", "EMBEDDING_MODEL", "DATA_DIR", "MAX_PDF_PAGES",
-         "TOP_K", "INDEX_KEEP_DAYS"]
+         "TOP_K", "INDEX_KEEP_DAYS", "SUPABASE_DB_URL"]
 for _k in _KEYS:
     if not os.getenv(_k):
         try:
@@ -47,7 +48,7 @@ st.set_page_config(page_title=APP_NAME, page_icon="📚", layout="wide")
 
 
 # ============================================================================
-# 2. ACCOUNTS, SUBSCRIPTIONS AND ACTIVITY LOG
+# 2. ACCOUNTS, SUBSCRIPTIONS AND ACTIVITY LOG (SUPABASE POSTGRESQL)
 # ============================================================================
 
 ONLINE_WINDOW_SEC = 300      # user counts as "online" if seen in the last 5 minutes
@@ -59,50 +60,91 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,40}$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    id BIGSERIAL PRIMARY KEY,
+    username TEXT NOT NULL,
     full_name TEXT DEFAULT '',
     password_hash TEXT NOT NULL,
     salt TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
     is_active INTEGER NOT NULL DEFAULT 1,
-    expires_at REAL,
+    expires_at DOUBLE PRECISION,
     daily_limit INTEGER NOT NULL DEFAULT 50,
     note TEXT DEFAULT '',
-    created_at REAL NOT NULL,
-    last_login REAL,
-    last_seen REAL,
+    created_at DOUBLE PRECISION NOT NULL,
+    last_login DOUBLE PRECISION,
+    last_seen DOUBLE PRECISION,
     session_token TEXT,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until REAL
+    locked_until DOUBLE PRECISION
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
+
 CREATE TABLE IF NOT EXISTS activity (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT,
     username TEXT,
     event TEXT NOT NULL,
     detail TEXT DEFAULT '',
-    ts REAL NOT NULL
+    ts DOUBLE PRECISION NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_user_event ON activity(user_id, event, ts);
 """
 
 
-def _data_dir():
-    d = os.getenv("DATA_DIR", "data")
-    os.makedirs(d, exist_ok=True)
-    return d
+class _DatabaseConnection:
+    """Compatibility wrapper for the app's existing c.execute(...) calls."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.cursor = connection.cursor(cursor_factory=DictCursor)
+
+    @staticmethod
+    def _sql(query):
+        return query.replace("?", "%s")
+
+    def execute(self, query, params=None):
+        self.cursor.execute(self._sql(query), params or ())
+        return self.cursor
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.cursor.execute(statement)
+
+    def close(self):
+        self.cursor.close()
+        self.connection.close()
 
 
 @contextmanager
 def _conn():
-    con = sqlite3.connect(os.path.join(_data_dir(), "app.db"), timeout=15)
-    con.row_factory = sqlite3.Row
+    """Open a persistent Supabase PostgreSQL connection."""
+    database_url = os.getenv("SUPABASE_DB_URL", "").strip()
+    if not database_url:
+        raise RuntimeError(
+            "SUPABASE_DB_URL is missing. Add your Supabase Session Pooler URI "
+            "to Streamlit Cloud > App settings > Secrets."
+        )
+    raw = psycopg2.connect(
+        database_url,
+        connect_timeout=15,
+        cursor_factory=DictCursor,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+        application_name="pdf-chatbot-streamlit",
+    )
+    db = _DatabaseConnection(raw)
     try:
-        yield con
-        con.commit()
+        yield db
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
     finally:
-        con.close()
+        db.close()
+
 
 
 def _hash(password, salt_hex):
@@ -143,22 +185,19 @@ def generate_password(n=10):
 
 # ---------------------------------------------------------------- setup
 def init_db():
-    """Create tables. Create the first admin from ADMIN_USERNAME / ADMIN_PASSWORD.
-
-    Returns True when an admin account exists, False when setup is still needed.
-    """
+    """Create PostgreSQL tables. Create first admin from Streamlit Secrets."""
     with _conn() as c:
-        c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         has_admin = c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone()
         u, p = os.getenv("ADMIN_USERNAME"), os.getenv("ADMIN_PASSWORD")
         if has_admin:
-            # Forgot the admin password? Set ADMIN_FORCE_RESET=true with ADMIN_USERNAME / ADMIN_PASSWORD,
-            # restart the app once, then remove ADMIN_FORCE_RESET again.
             if u and p and os.getenv("ADMIN_FORCE_RESET", "").lower() == "true":
                 salt = secrets.token_hex(16)
-                c.execute("UPDATE users SET password_hash=?, salt=?, session_token=NULL, failed_attempts=0, locked_until=NULL "
-                          "WHERE username=? AND role='admin'", (_hash(p, salt), salt, u.strip()))
+                c.execute(
+                    "UPDATE users SET password_hash=?, salt=?, session_token=NULL, "
+                    "failed_attempts=0, locked_until=NULL WHERE LOWER(username)=LOWER(?) AND role='admin'",
+                    (_hash(p, salt), salt, u.strip()),
+                )
             return True
         if not (u and p):
             return False
@@ -172,6 +211,7 @@ def init_db():
         return True
 
 
+
 # ---------------------------------------------------------------- login
 def authenticate(username, password):
     """Returns (user_dict_with_token, '') on success or (None, error_message)."""
@@ -179,7 +219,7 @@ def authenticate(username, password):
     password = password or ""
     now = time.time()
     with _conn() as c:
-        u = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        u = c.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?)", (username,)).fetchone()
         if not u:
             _hash(password, "00" * 16)  # keep timing similar
             _log(c, None, username, "login_failed", "unknown user")
@@ -275,7 +315,7 @@ def create_user(username, password, full_name="", days_valid=30, daily_limit=50,
                  expires, int(daily_limit), note.strip(), time.time()),
             )
             _log(c, None, username, "user_created", f"valid_days={days_valid}")
-    except sqlite3.IntegrityError:
+    except psycopg2.IntegrityError:
         return False, "This username already exists."
     return True, "Account created."
 
@@ -1112,4 +1152,3 @@ def main():
 
 
 main()
-
