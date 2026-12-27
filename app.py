@@ -7,10 +7,10 @@ Sections in this file:
   4. Web pages (login, chatbot, my account, admin panel)
 """
 import hashlib
-import io
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -18,6 +18,7 @@ import psycopg2
 from psycopg2.extras import DictCursor
 import time
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -36,7 +37,8 @@ load_dotenv()
 # ---- Configuration: .env file first, then Streamlit Secrets --------------------
 _KEYS = ["GOOGLE_API_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "APP_NAME", "APP_URL",
          "CONTACT_INFO", "GEMINI_MODEL", "EMBEDDING_MODEL", "DATA_DIR", "MAX_PDF_PAGES",
-         "TOP_K", "INDEX_KEEP_DAYS", "SUPABASE_DB_URL"]
+         "TOP_K", "INDEX_KEEP_DAYS", "SUPABASE_DB_URL",
+         "OCR_LANG", "OCR_WORKERS", "EMBED_WORKERS"]
 for _k in _KEYS:
     if not os.getenv(_k):
         try:
@@ -45,6 +47,9 @@ for _k in _KEYS:
                 os.environ[_k] = str(_v)
         except Exception:  # no secrets file
             pass
+
+# One thread per Tesseract process: we run several pages side by side instead.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 APP_NAME = os.getenv("APP_NAME", "PDF Chatbot - Ask Your Book")
 st.set_page_config(page_title=APP_NAME, page_icon="📚", layout="wide")
@@ -114,21 +119,25 @@ class _DatabaseConnection:
             if statement.strip():
                 self.cursor.execute(statement)
 
-    def close(self):
-        self.cursor.close()
-        self.connection.close()
+
+POOL_SIZE = 5           # idle database connections kept open for reuse
+PING_AFTER_SEC = 30     # test a connection that has been idle longer than this
 
 
-@contextmanager
-def _conn():
-    """Open a persistent Supabase PostgreSQL connection."""
+@st.cache_resource(show_spinner=False)
+def _pool():
+    """Idle connections shared by all sessions: (connection, last_used)."""
+    return queue.LifoQueue(maxsize=POOL_SIZE)
+
+
+def _connect():
     database_url = os.getenv("SUPABASE_DB_URL", "").strip()
     if not database_url:
         raise RuntimeError(
             "SUPABASE_DB_URL is missing. Add your Supabase Session Pooler URI "
             "to Streamlit Cloud > App settings > Secrets."
         )
-    raw = psycopg2.connect(
+    return psycopg2.connect(
         database_url,
         connect_timeout=15,
         cursor_factory=DictCursor,
@@ -138,16 +147,56 @@ def _conn():
         keepalives_count=5,
         application_name="pdf-chatbot-streamlit",
     )
-    db = _DatabaseConnection(raw)
+
+
+def _checkout():
+    """Returns a working connection, reusing an idle one when possible."""
+    while True:
+        try:
+            raw, last_used = _pool().get_nowait()
+        except queue.Empty:
+            return _connect()
+        if raw.closed:
+            continue
+        if time.time() - last_used > PING_AFTER_SEC:
+            try:
+                with raw.cursor() as cur:
+                    cur.execute("SELECT 1")
+                raw.rollback()
+            except psycopg2.Error:  # server dropped it while idle
+                raw.close()
+                continue
+        return raw
+
+
+@contextmanager
+def _conn():
+    """Borrow a Supabase PostgreSQL connection; commit, then keep it for reuse."""
+    raw = _checkout()
+    db = None
+    healthy = False
     try:
+        db = _DatabaseConnection(raw)
         yield db
         raw.commit()
+        healthy = True
     except Exception:
-        raw.rollback()
+        try:
+            raw.rollback()
+            healthy = True
+        except psycopg2.Error:
+            pass
         raise
     finally:
-        db.close()
-
+        if db is not None:
+            db.cursor.close()
+        if healthy and not raw.closed:
+            try:
+                _pool().put_nowait((raw, time.time()))
+            except queue.Full:
+                raw.close()
+        else:
+            raw.close()
 
 
 def _hash(password, salt_hex):
@@ -287,8 +336,11 @@ def logout(user_id, token=None):
 
 def log_event(user_id, event, detail=""):
     with _conn() as c:
-        u = c.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()
-        _log(c, user_id, u["username"] if u else "", event, detail)
+        c.execute(
+            "INSERT INTO activity(user_id, username, event, detail, ts) "
+            "VALUES (?, COALESCE((SELECT username FROM users WHERE id=?), ''), ?, ?, ?)",
+            (user_id, user_id, event, detail, time.time()),
+        )
 
 
 # ---------------------------------------------------------------- usage
@@ -353,8 +405,7 @@ def list_users():
     return out
 
 
-def stats():
-    users = [u for u in list_users() if u["role"] != "admin"]
+def stats(users):
     return {
         "total": len(users),
         "active": sum(u["status"] == "Active" for u in users),
@@ -496,18 +547,31 @@ def _with_retry(fn, tries=7):
 
 
 # ---------------------------------------------------------------- reading
-def _ocr_page(page, scale=1.8):
+def _cpu_count():
+    try:
+        return len(os.sched_getaffinity(0))  # CPUs this app may really use
+    except AttributeError:  # Windows / macOS
+        return os.cpu_count() or 1
+
+
+def _render_for_ocr(page, scale=1.8):
+    """Page as a grayscale image (Tesseract works in grayscale anyway)."""
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csGRAY, alpha=False)
+    image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+    image.format = "PPM"  # uncompressed temp file: skips slow PNG encoding
+    return image
+
+
+def _ocr_image(image, scale=1.8):
     """OCR one scanned PDF page at a balanced resolution for faster processing.
 
     1.8x keeps useful text quality for typical documents while reducing the
     rendered pixels substantially compared with the previous 2.5x setting.
     """
-    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-    image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
     # English and Urdu trained data are installed by packages.txt. Tesseract
     # reports word boxes, which we combine into the line format used by citations.
     data = pytesseract.image_to_data(
-        image, lang="eng+urd", config="--psm 6", output_type=pytesseract.Output.DICT
+        image, lang=os.getenv("OCR_LANG", "eng+urd"), config="--psm 6", output_type=pytesseract.Output.DICT
     )
     grouped = {}
     count = len(data.get("text", []))
@@ -554,18 +618,23 @@ def _needs_ocr(lines):
 
 
 def extract_pages(path, progress=None):
-    """Read normal pages directly and OCR only scanned/sparse pages in mixed PDFs."""
+    """Read normal pages directly and OCR only scanned/sparse pages in mixed PDFs.
+
+    Text is read first (fast). Scanned pages are then OCR'd several at a time.
+    PyMuPDF is used only on this thread; worker threads only run Tesseract.
+    """
     doc = fitz.open(path)
     if doc.needs_pass:
         doc.close()
         raise ValueError("This PDF is password protected. Please remove the password and upload again.")
     pages = []
+    scanned = []  # indexes of pages that need OCR
     total = len(doc)
+    text_flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES  # don't copy image data
     try:
         for i, page in enumerate(doc):
             lines = []
-            used_ocr = False
-            data = page.get_text("dict", sort=True)
+            data = page.get_text("dict", sort=True, flags=text_flags)
             for block in data.get("blocks", []):
                 if block.get("type") != 0:
                     continue
@@ -574,26 +643,60 @@ def extract_pages(path, progress=None):
                     if text:
                         x0, y0, x1, y1 = line["bbox"]
                         lines.append([text, round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
-            if _needs_ocr(lines):
-                used_ocr = True
-                try:
-                    ocr_lines = _ocr_page(page)
-                    # Keep the better extraction if OCR returns less content;
-                    # this avoids replacing a sparse but valid text page.
-                    if sum(len(x[0]) for x in ocr_lines) > sum(len(x[0]) for x in lines):
-                        lines = ocr_lines
-                except Exception as e:  # noqa: BLE001
-                    raise ValueError(
-                        "OCR could not process a scanned page. Check that Tesseract and its language data are installed and that the PDF is readable."
-                    ) from e
+            # A page with no images and no drawings has nothing for OCR to find.
+            if _needs_ocr(lines) and (page.get_images() or page.get_drawings()
+                                      or page.first_annot or page.first_widget):
+                scanned.append(i)
             pages.append({"n": i + 1, "w": round(page.rect.width, 1), "h": round(page.rect.height, 1),
-                          "lines": lines, "ocr_used": used_ocr})
+                          "lines": lines, "ocr_used": False})
             if progress:
-                stage = "OCR scanning" if used_ocr else "Reading"
-                progress(0.30 * (i + 1) / total, f"{stage} page {i + 1} of {total}...")
+                progress(0.05 * (i + 1) / total, f"Reading page {i + 1} of {total}...")
+
+        if scanned:
+            _ocr_pages(doc, pages, scanned, progress)
     finally:
         doc.close()
     return pages
+
+
+def _ocr_pages(doc, pages, scanned, progress=None):
+    """OCR the listed pages in parallel and store the lines back into `pages`."""
+    workers = int(os.getenv("OCR_WORKERS", "0")) or min(_cpu_count(), 4)
+    todo = iter(scanned)
+    running = {}  # future -> page index
+    done = 0
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        if progress:
+            progress(0.05, f"OCR scanning {len(scanned)} page(s)...")
+        while True:
+            # Only render a few pages ahead, so a big scanned book fits in memory.
+            while len(running) < workers + 1:
+                i = next(todo, None)
+                if i is None:
+                    break
+                running[pool.submit(_ocr_image, _render_for_ocr(doc[i]))] = i
+            if not running:
+                return
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                i = running.pop(future)
+                ocr_lines = future.result()
+                # Keep the better extraction if OCR returns less content;
+                # this avoids replacing a sparse but valid text page.
+                if sum(len(x[0]) for x in ocr_lines) > sum(len(x[0]) for x in pages[i]["lines"]):
+                    pages[i]["lines"] = ocr_lines
+                pages[i]["ocr_used"] = True
+                done += 1
+                if progress:
+                    progress(0.05 + 0.45 * done / len(scanned),
+                             f"OCR scanning: {done} of {len(scanned)} scanned pages...")
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(
+            "OCR could not process a scanned page. Check that Tesseract and its language data are installed and that the PDF is readable."
+        ) from e
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def build_chunks(pages, max_chars=1100, overlap_lines=2):
@@ -618,19 +721,32 @@ def build_chunks(pages, max_chars=1100, overlap_lines=2):
 
 
 def build_index(docs, folder, progress=None, batch_size=64):
-    """Embeds chunks in small batches (safe for 500-600 page books) and saves to disk."""
+    """Embeds chunks in small batches, several batches at once, and saves to disk."""
     emb = get_embeddings()
-    db = None
+    workers = max(1, int(os.getenv("EMBED_WORKERS", "4")))
     total = len(docs)
-    for s in range(0, total, batch_size):
-        batch = docs[s:s + batch_size]
-        if db is None:
-            db = _with_retry(lambda: FAISS.from_documents(batch, emb))
-        else:
-            _with_retry(lambda: db.add_documents(batch))
-        if progress:
-            done = min(s + batch_size, total)
-            progress(0.30 + 0.68 * done / total, f"Indexing section {done} of {total}...")
+    texts = [d.page_content for d in docs]
+    vectors = [None] * total
+
+    def embed(start):
+        batch = texts[start:start + batch_size]
+        return start, _with_retry(lambda: emb.embed_documents(batch))
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(embed, s) for s in range(0, total, batch_size)]
+        done = 0
+        for future in as_completed(futures):
+            start, result = future.result()
+            vectors[start:start + len(result)] = result
+            done += len(result)
+            if progress:
+                progress(0.50 + 0.48 * done / total, f"Indexing section {done} of {total}...")
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    db = FAISS.from_embeddings(list(zip(texts, vectors)), emb,
+                               metadatas=[d.metadata for d in docs])
     db.save_local(folder)
 
 
@@ -651,6 +767,7 @@ def prepare_document(file_bytes, file_hash, progress=None, max_pages=1000):
         src = os.path.join(tmp, "source.pdf")
         with open(src, "wb") as f:
             f.write(file_bytes)
+        started = time.time()
         try:
             pages = extract_pages(src, progress)
         except ValueError:
@@ -663,10 +780,14 @@ def prepare_document(file_bytes, file_hash, progress=None, max_pages=1000):
         docs = build_chunks(pages)
         if not docs:
             raise ValueError("No readable text was found, even after OCR. The scan may be blank, very blurry, or use an unsupported language.")
+        read_done = time.time()
         build_index(docs, tmp, progress)
+        index_done = time.time()
         ocr_pages = sum(1 for p in pages if p.get("ocr_used", False))
         meta = {"pages": len(pages), "chunks": len(docs), "empty_pages": empty,
-                "ocr_pages": ocr_pages}
+                "ocr_pages": ocr_pages,
+                "read_seconds": round(read_done - started, 1),
+                "index_seconds": round(index_done - read_done, 1)}
         with open(os.path.join(tmp, "pages.json"), "w", encoding="utf-8") as f:
             json.dump(pages, f, ensure_ascii=False)
         with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
@@ -994,7 +1115,10 @@ def page_chatbot(user):
         bar.empty()
         st.session_state.update(doc_fid=fid, doc_hash=file_hash, doc_meta=meta,
                                 doc_name=uploaded.name, chat=[])
-        log_event(user["id"], "upload", f"{uploaded.name} ({meta['pages']} pages)")
+        timing = ("cached" if meta["cached"] else
+                  f"read/OCR {meta['read_seconds']}s, index {meta['index_seconds']}s, "
+                  f"{meta.get('ocr_pages', 0)} OCR pages")
+        log_event(user["id"], "upload", f"{uploaded.name} ({meta['pages']} pages; {timing})")
 
     meta, doc_hash = st.session_state["doc_meta"], st.session_state["doc_hash"]
     ocr_note = f" · {meta.get('ocr_pages', 0)} scanned/sparse pages OCR'd" if meta.get("ocr_pages") is not None else ""
@@ -1079,7 +1203,8 @@ def page_account(user):
 def page_admin(admin):
     st.header("🛠 Admin panel")
     show_flash()
-    s = stats()
+    users = [u for u in list_users() if u["role"] != "admin"]
+    s = stats(users)
     cols = st.columns(6)
     for col, (label, key) in zip(cols, [("Customers", "total"), ("Active", "active"), ("Online now", "online"),
                                         ("Expired", "expired"), ("Disabled", "disabled"),
@@ -1088,7 +1213,6 @@ def page_admin(admin):
     st.caption("System status: ✅ running" if os.getenv("GOOGLE_API_KEY") else "System status: ⚠ GOOGLE_API_KEY missing")
 
     t_users, t_new, t_manage, t_log = st.tabs(["Customers", "➕ Create account", "Manage account", "Activity log"])
-    users = [u for u in list_users() if u["role"] != "admin"]
 
     with t_users:
         if users:
@@ -1195,8 +1319,18 @@ def page_admin(admin):
 
 
 # ---- Main -----------------------------------------------------------------------
-def main():
+@st.cache_resource(show_spinner=False)
+def _init_db_once():
+    """Set up the database once per app start, not on every click."""
     if not init_db():
+        raise LookupError("admin not configured")  # errors are not cached
+    return True
+
+
+def main():
+    try:
+        _init_db_once()
+    except LookupError:
         st.error("First-time setup needed: add ADMIN_USERNAME and ADMIN_PASSWORD to your .env file "
                  "or Streamlit Secrets, then reload this page.")
         st.stop()
@@ -1230,3 +1364,4 @@ def main():
 
 
 main()
+
