@@ -7,6 +7,7 @@ Sections in this file:
   4. Web pages (login, chatbot, my account, admin panel)
 """
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -22,6 +23,8 @@ from datetime import datetime
 
 import pandas as pd
 import pymupdf as fitz  # PyMuPDF
+import pytesseract
+from PIL import Image
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_community.vectorstores import FAISS
@@ -493,30 +496,82 @@ def _with_retry(fn, tries=7):
 
 
 # ---------------------------------------------------------------- reading
+def _ocr_page(page, scale=2.5):
+    """OCR one scanned PDF page and return text lines with PDF-coordinate boxes."""
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+    # English and Urdu trained data are installed by packages.txt. Tesseract
+    # reports word boxes, which we combine into the line format used by citations.
+    data = pytesseract.image_to_data(
+        image, lang="eng+urd", config="--psm 6", output_type=pytesseract.Output.DICT
+    )
+    grouped = {}
+    count = len(data.get("text", []))
+    for j in range(count):
+        word = (data["text"][j] or "").strip()
+        try:
+            confidence = float(data["conf"][j])
+        except (TypeError, ValueError):
+            confidence = -1
+        if not word or confidence < 0:
+            continue
+        key = (data["block_num"][j], data["par_num"][j], data["line_num"][j])
+        x0 = data["left"][j] / scale
+        y0 = data["top"][j] / scale
+        x1 = (data["left"][j] + data["width"][j]) / scale
+        y1 = (data["top"][j] + data["height"][j]) / scale
+        item = grouped.setdefault(key, {"words": [], "x0": x0, "y0": y0, "x1": x1, "y1": y1})
+        item["words"].append(word)
+        item["x0"] = min(item["x0"], x0)
+        item["y0"] = min(item["y0"], y0)
+        item["x1"] = max(item["x1"], x1)
+        item["y1"] = max(item["y1"], y1)
+    lines = []
+    for item in grouped.values():
+        text = " ".join(item["words"]).strip()
+        if text:
+            lines.append([text, round(item["x0"], 1), round(item["y0"], 1),
+                          round(item["x1"], 1), round(item["y1"], 1)])
+    lines.sort(key=lambda row: (row[2], row[1]))
+    return lines
+
+
 def extract_pages(path, progress=None):
-    """Returns a list of pages: {n, w, h, lines: [[text, x0, y0, x1, y1], ...]}."""
+    """Extract selectable text; automatically OCR pages that contain only images."""
     doc = fitz.open(path)
     if doc.needs_pass:
         doc.close()
         raise ValueError("This PDF is password protected. Please remove the password and upload again.")
     pages = []
     total = len(doc)
-    for i, page in enumerate(doc):
-        lines = []
-        data = page.get_text("dict", sort=True)
-        for block in data.get("blocks", []):
-            if block.get("type") != 0:
-                continue
-            for line in block.get("lines", []):
-                text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
-                if text:
-                    x0, y0, x1, y1 = line["bbox"]
-                    lines.append([text, round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
-        pages.append({"n": i + 1, "w": round(page.rect.width, 1), "h": round(page.rect.height, 1),
-                      "lines": lines})
-        if progress and (i % 10 == 0 or i == total - 1):
-            progress(0.30 * (i + 1) / total, f"Reading page {i + 1} of {total}...")
-    doc.close()
+    try:
+        for i, page in enumerate(doc):
+            lines = []
+            used_ocr = False
+            data = page.get_text("dict", sort=True)
+            for block in data.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+                    if text:
+                        x0, y0, x1, y1 = line["bbox"]
+                        lines.append([text, round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
+            if not lines:
+                used_ocr = True
+                try:
+                    lines = _ocr_page(page)
+                except Exception as e:  # noqa: BLE001
+                    raise ValueError(
+                        "OCR could not process this scanned PDF. Please check that the OCR language data is installed and the PDF is readable."
+                    ) from e
+            pages.append({"n": i + 1, "w": round(page.rect.width, 1), "h": round(page.rect.height, 1),
+                          "lines": lines})
+            if progress:
+                stage = "OCR scanning" if used_ocr else "Reading"
+                progress(0.30 * (i + 1) / total, f"{stage} page {i + 1} of {total}...")
+    finally:
+        doc.close()
     return pages
 
 
@@ -586,8 +641,7 @@ def prepare_document(file_bytes, file_hash, progress=None, max_pages=1000):
         empty = sum(1 for p in pages if not p["lines"])
         docs = build_chunks(pages)
         if not docs:
-            raise ValueError("No selectable text found. This looks like a scanned PDF (images only). "
-                             "Please upload a text-based PDF or run OCR on it first.")
+            raise ValueError("No readable text was found, even after OCR. The scan may be blank, very blurry, or use an unsupported language.")
         build_index(docs, tmp, progress)
         meta = {"pages": len(pages), "chunks": len(docs), "empty_pages": empty}
         with open(os.path.join(tmp, "pages.json"), "w", encoding="utf-8") as f:
