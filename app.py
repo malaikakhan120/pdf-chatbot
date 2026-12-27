@@ -496,8 +496,12 @@ def _with_retry(fn, tries=7):
 
 
 # ---------------------------------------------------------------- reading
-def _ocr_page(page, scale=2.5):
-    """OCR one scanned PDF page and return text lines with PDF-coordinate boxes."""
+def _ocr_page(page, scale=1.8):
+    """OCR one scanned PDF page at a balanced resolution for faster processing.
+
+    1.8x keeps useful text quality for typical documents while reducing the
+    rendered pixels substantially compared with the previous 2.5x setting.
+    """
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
     image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
     # English and Urdu trained data are installed by packages.txt. Tesseract
@@ -536,8 +540,21 @@ def _ocr_page(page, scale=2.5):
     return lines
 
 
+def _needs_ocr(lines):
+    """Detect image/scanned pages in mixed PDFs, including pages with tiny headers.
+
+    A page with a handful of selectable characters is often a scanned page
+    with only a page number/header layer. OCR those pages too. Normal text pages
+    bypass OCR entirely.
+    """
+    text = " ".join(str(line[0]) for line in lines if line and line[0])
+    words = re.findall(r"\w+", text, flags=re.UNICODE)
+    useful_chars = sum(ch.isalnum() for ch in text)
+    return useful_chars < 45 or len(words) < 8
+
+
 def extract_pages(path, progress=None):
-    """Extract selectable text; automatically OCR pages that contain only images."""
+    """Read normal pages directly and OCR only scanned/sparse pages in mixed PDFs."""
     doc = fitz.open(path)
     if doc.needs_pass:
         doc.close()
@@ -557,16 +574,20 @@ def extract_pages(path, progress=None):
                     if text:
                         x0, y0, x1, y1 = line["bbox"]
                         lines.append([text, round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
-            if not lines:
+            if _needs_ocr(lines):
                 used_ocr = True
                 try:
-                    lines = _ocr_page(page)
+                    ocr_lines = _ocr_page(page)
+                    # Keep the better extraction if OCR returns less content;
+                    # this avoids replacing a sparse but valid text page.
+                    if sum(len(x[0]) for x in ocr_lines) > sum(len(x[0]) for x in lines):
+                        lines = ocr_lines
                 except Exception as e:  # noqa: BLE001
                     raise ValueError(
-                        "OCR could not process this scanned PDF. Please check that the OCR language data is installed and the PDF is readable."
+                        "OCR could not process a scanned page. Check that Tesseract and its language data are installed and that the PDF is readable."
                     ) from e
             pages.append({"n": i + 1, "w": round(page.rect.width, 1), "h": round(page.rect.height, 1),
-                          "lines": lines})
+                          "lines": lines, "ocr_used": used_ocr})
             if progress:
                 stage = "OCR scanning" if used_ocr else "Reading"
                 progress(0.30 * (i + 1) / total, f"{stage} page {i + 1} of {total}...")
@@ -643,7 +664,9 @@ def prepare_document(file_bytes, file_hash, progress=None, max_pages=1000):
         if not docs:
             raise ValueError("No readable text was found, even after OCR. The scan may be blank, very blurry, or use an unsupported language.")
         build_index(docs, tmp, progress)
-        meta = {"pages": len(pages), "chunks": len(docs), "empty_pages": empty}
+        ocr_pages = sum(1 for p in pages if p.get("ocr_used", False))
+        meta = {"pages": len(pages), "chunks": len(docs), "empty_pages": empty,
+                "ocr_pages": ocr_pages}
         with open(os.path.join(tmp, "pages.json"), "w", encoding="utf-8") as f:
             json.dump(pages, f, ensure_ascii=False)
         with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
@@ -974,8 +997,9 @@ def page_chatbot(user):
         log_event(user["id"], "upload", f"{uploaded.name} ({meta['pages']} pages)")
 
     meta, doc_hash = st.session_state["doc_meta"], st.session_state["doc_hash"]
+    ocr_note = f" · {meta.get('ocr_pages', 0)} scanned/sparse pages OCR'd" if meta.get("ocr_pages") is not None else ""
     st.success(f"**{st.session_state['doc_name']}** · {meta['pages']} pages · "
-               f"{meta['chunks']} sections indexed. Ask your question below.")
+               f"{meta['chunks']} sections indexed{ocr_note}. Ask your question below.")
     if meta.get("empty_pages", 0) > max(3, meta["pages"] * 0.2):
         st.warning(f"{meta['empty_pages']} pages have no selectable text (scanned images). "
                    "Answers from those pages are not possible.")
